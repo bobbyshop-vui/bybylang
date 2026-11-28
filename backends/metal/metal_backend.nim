@@ -94,6 +94,9 @@ when defined(macosx):
     {.importc: "metal_embedding_lookup", header: "metal_shim.h".}
   proc metal_activation_backward_c(kernelSrc: cstring, op: cint, x, dy: ptr float32, dx: ptr float32, n: cint, error_out: ptr cstring): cint
     {.importc: "metal_activation_backward", header: "metal_shim.h".}
+  proc metal_apflu_c(kernelSrc: cstring, x, dy: ptr float32, dst: ptr float32, n: cint,
+                     alpha, beta: cfloat, error_out: ptr cstring): cint
+    {.importc: "metal_apflu", header: "metal_shim.h".}
   proc metal_layernorm_backward_c(kernelSrc: cstring, dy, x, gamma, beta: ptr float32,
                                      dx, dgamma, dbeta: ptr float32, rows, cols: cint, eps: float32, error_out: ptr cstring): cint
     {.importc: "metal_layernorm_backward", header: "metal_shim.h".}
@@ -395,11 +398,10 @@ when defined(macosx):
   proc metalLayernorm*(x, gamma, beta: seq[float32], rows, cols: int, eps: float32): seq[float32]  {.apiHooked.}=
     let n = rows * cols
     result = newSeq[float32](n)
-    var xVar = x
-    var gammaVar = gamma
-    var betaVar = beta
+    if n == 0: return
     var err: cstring = nil
-    let ok = metal_layernorm_c(kMetalKernelSrc.cstring, addr xVar[0], addr gammaVar[0], addr betaVar[0], addr result[0], cint(rows), cint(cols), eps, addr err)
+    let ok = metal_layernorm_c(kMetalKernelSrc.cstring, unsafeAddr x[0], unsafeAddr gamma[0],
+                               unsafeAddr beta[0], addr result[0], cint(rows), cint(cols), eps, addr err)
     if ok == 0:
       raise newException(CatchableError, "metal_layernorm failed")
 
@@ -414,37 +416,33 @@ when defined(macosx):
       raise newException(CatchableError, "metal_embedding_lookup failed")
 
   proc metalApflu*(x: seq[float32], alpha, beta: float32): seq[float32]  {.apiHooked.}=
-    if alpha != 0.1'f32 or beta != 1.0'f32:
-      raise newException(CatchableError,
-        "metalApflu: the Metal kernel currently only supports alpha=0.1, beta=1.0")
     let n = x.len
     result = newSeq[float32](n)
-    var xVar = x
+    if n == 0: return
     var err: cstring = nil
-    let ok = metal_activation_c(kMetalKernelSrc.cstring, 3.cint, addr xVar[0], addr result[0], cint(n), 0.0'f32, addr err)
+    let ok = metal_apflu_c(kMetalKernelSrc.cstring, unsafeAddr x[0], nil, addr result[0],
+                           cint(n), cfloat(alpha), cfloat(beta), addr err)
     if ok == 0:
-      raise newException(CatchableError, "metal_activation(apflu) failed")
+      raise newException(CatchableError, "metal_apflu failed")
 
   proc metalApfluBackward*(x, dy: seq[float32], alpha, beta: float32): seq[float32]  {.apiHooked.}=
-    if alpha != 0.1'f32 or beta != 1.0'f32:
-      raise newException(CatchableError,
-        "metalApfluBackward: the Metal kernel currently only supports alpha=0.1, beta=1.0")
     let n = x.len
     result = newSeq[float32](n)
-    var xVar = x; var dyVar = dy
+    if n == 0: return
     var err: cstring = nil
-    let ok = metal_activation_backward_c(kMetalKernelSrc.cstring, 3.cint, addr xVar[0], addr dyVar[0], addr result[0], cint(n), addr err)
+    let ok = metal_apflu_c(kMetalKernelSrc.cstring, unsafeAddr x[0], unsafeAddr dy[0], addr result[0],
+                           cint(n), cfloat(alpha), cfloat(beta), addr err)
     if ok == 0:
-      raise newException(CatchableError, "metal_activation_backward(apflu) failed")
+      raise newException(CatchableError, "metal_apflu(backward) failed")
 
   proc metalLayernormBackward*(dy, x, gamma, beta: seq[float32], rows, cols: int, eps: float32): tuple[dx, dgamma, dbeta: seq[float32]]  {.apiHooked.}=
     var dx = newSeq[float32](rows * cols)
     var dgamma = newSeq[float32](cols)
     var dbeta = newSeq[float32](cols)
-    var dyVar = dy; var xVar = x; var gammaVar = gamma; var betaVar = beta
     var err: cstring = nil
+    let betaPtr = if beta.len > 0: unsafeAddr beta[0] else: nil
     let ok = metal_layernorm_backward_c(kMetalKernelSrc.cstring,
-      addr dyVar[0], addr xVar[0], addr gammaVar[0], addr betaVar[0],
+      unsafeAddr dy[0], unsafeAddr x[0], unsafeAddr gamma[0], betaPtr,
       addr dx[0], addr dgamma[0], addr dbeta[0], cint(rows), cint(cols), eps, addr err)
     if ok == 0:
       raise newException(CatchableError, "metal_layernorm_backward failed")

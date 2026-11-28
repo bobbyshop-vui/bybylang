@@ -64,7 +64,12 @@ int metal_embedding_lookup(const char* kernel_src, const float* table, const int
 // so apflu backward always fell back to the CPU even with the metal backend).
 int metal_activation_backward(const char* kernel_src, int op, const float* x, const float* dy, float* dx, int n, char** error_out);
 
-// Calls layernorm_backward_kernel. dx: rows*cols elements, dgamma/dbeta: cols elements.
+// APFLU with explicit alpha/beta: forward when dy == NULL, else the backward pass.
+int metal_apflu(const char* kernel_src, const float* x, const float* dy, float* out, int n,
+                float alpha, float beta, char** error_out);
+
+// LayerNorm backward (row kernels + chunked dgamma/dbeta reduction).
+// dx: rows*cols elements, dgamma/dbeta: cols elements.
 int metal_layernorm_backward(const char* kernel_src, const float* dy, const float* x,
                               const float* gamma, const float* beta,
                               float* dx, float* dgamma, float* dbeta,

@@ -240,6 +240,147 @@ int metal_simdgroup_matrix_supported(void) {
     }
 }
 
+// LayerNorm row kernels: simdgroup reductions (simd_sum, several rows per
+// threadgroup) on Apple GPUs - the same Apple7 family check as the simdgroup
+// GEMMs - and threadgroup-memory reductions on Intel/AMD GPUs.
+// BYBY_METAL_SIMD_NORM=1 / 0 forces the choice.
+static BOOL bbUseSimdNorm(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("BYBY_METAL_SIMD_NORM");
+        if (e && e[0] == '1') cached = 1;
+        else if (e && e[0] == '0') cached = 0;
+        else {
+            cached = 0;
+            if (@available(macOS 10.15, *)) cached = [gDevice supportsFamily:MTLGPUFamilyApple7] ? 1 : 0;
+        }
+    }
+    return cached == 1;
+}
+
+// Threadgroup width for one-row-per-threadgroup kernels: ~one thread per column.
+static NSUInteger bbRowThreads(id<MTLComputePipelineState> p, int cols) {
+    NSUInteger t = 32;
+    while (t < (NSUInteger)cols && t < 256) t *= 2;
+    return MIN(t, (NSUInteger)p.maxTotalThreadsPerThreadgroup);
+}
+
+// Dispatches one simdgroup per row: returns the threadgroup width and grid size.
+static void bbSimdRowGrid(id<MTLComputePipelineState> p, int rows, NSUInteger *tgThreads, NSUInteger *groups) {
+    NSUInteger w = p.threadExecutionWidth ? p.threadExecutionWidth : 32;
+    NSUInteger t = MIN((NSUInteger)p.maxTotalThreadsPerThreadgroup, (NSUInteger)256);
+    t = MAX(w, t / w * w);
+    NSUInteger rowsPerTg = t / w;
+    *tgThreads = t;
+    *groups = ((NSUInteger)rows + rowsPerTg - 1) / rowsPerTg;
+}
+
+static int bbEncodeLayernorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> gamma,
+                             id<MTLBuffer> beta, id<MTLBuffer> y, int rows, int cols, float eps) {
+    const BOOL simd = bbUseSimdNorm();
+    id<MTLComputePipelineState> p = getPipeline(simd ? @"layernorm_simd_kernel" : @"layernorm_kernel");
+    if (!p) return 0;
+    [enc setComputePipelineState:p];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:gamma offset:0 atIndex:1];
+    [enc setBuffer:beta offset:0 atIndex:2];
+    [enc setBuffer:y offset:0 atIndex:3];
+    [enc setBytes:&cols length:sizeof(int) atIndex:4];
+    [enc setBytes:&eps length:sizeof(float) atIndex:5];
+    if (simd) {
+        NSUInteger t, groups;
+        bbSimdRowGrid(p, rows, &t, &groups);
+        [enc setBytes:&rows length:sizeof(int) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(t, 1, 1)];
+    } else {
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(bbRowThreads(p, cols), 1, 1)];
+    }
+    return 1;
+}
+
+// dx (+ per-row mean/invStd) with one simdgroup/threadgroup per row, then the
+// dgamma/dbeta column partials per row chunk and their reduction. `barrier`
+// runs between the dependent dispatches.
+static int bbEncodeLayernormBackward(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> dy, id<MTLBuffer> x,
+                                     id<MTLBuffer> gamma, id<MTLBuffer> dx, id<MTLBuffer> dgamma,
+                                     id<MTLBuffer> dbeta, int rows, int cols, float eps,
+                                     void (^barrier)(void)) {
+    const BOOL simd = bbUseSimdNorm();
+    id<MTLComputePipelineState> pdx = getPipeline(simd ? @"layernorm_bwd_dx_simd_kernel" : @"layernorm_bwd_dx_tg_kernel");
+    id<MTLComputePipelineState> pparams = getPipeline(@"layernorm_bwd_params_kernel");
+    id<MTLComputePipelineState> preduce = getPipeline(@"layernorm_bwd_reduce_kernel");
+    if (!pdx || !pparams || !preduce || rows <= 0 || cols <= 0) return 0;
+    int chunkRows = 64;
+    int chunks = (rows + chunkRows - 1) / chunkRows;
+    id<MTLBuffer> stats = [gDevice newBufferWithLength:(NSUInteger)rows * 2 * sizeof(float) options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> partG = [gDevice newBufferWithLength:(NSUInteger)chunks * cols * sizeof(float) options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> partB = [gDevice newBufferWithLength:(NSUInteger)chunks * cols * sizeof(float) options:MTLResourceStorageModePrivate];
+    if (!stats || !partG || !partB) return 0;
+
+    [enc setComputePipelineState:pdx];
+    [enc setBuffer:dy offset:0 atIndex:0];
+    [enc setBuffer:x offset:0 atIndex:1];
+    [enc setBuffer:gamma offset:0 atIndex:2];
+    [enc setBuffer:stats offset:0 atIndex:3];
+    [enc setBuffer:dx offset:0 atIndex:4];
+    [enc setBytes:&rows length:sizeof(int) atIndex:5];
+    [enc setBytes:&cols length:sizeof(int) atIndex:6];
+    [enc setBytes:&eps length:sizeof(float) atIndex:7];
+    if (simd) {
+        NSUInteger t, groups;
+        bbSimdRowGrid(pdx, rows, &t, &groups);
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(t, 1, 1)];
+    } else {
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(bbRowThreads(pdx, cols), 1, 1)];
+    }
+    barrier();
+
+    [enc setComputePipelineState:pparams];
+    [enc setBuffer:dy offset:0 atIndex:0];
+    [enc setBuffer:x offset:0 atIndex:1];
+    [enc setBuffer:stats offset:0 atIndex:2];
+    [enc setBuffer:partG offset:0 atIndex:3];
+    [enc setBuffer:partB offset:0 atIndex:4];
+    [enc setBytes:&rows length:sizeof(int) atIndex:5];
+    [enc setBytes:&cols length:sizeof(int) atIndex:6];
+    [enc setBytes:&chunkRows length:sizeof(int) atIndex:7];
+    NSUInteger colThreads = MIN((NSUInteger)64, (NSUInteger)pparams.maxTotalThreadsPerThreadgroup);
+    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)cols + colThreads - 1) / colThreads, (NSUInteger)chunks, 1)
+        threadsPerThreadgroup:MTLSizeMake(colThreads, 1, 1)];
+    barrier();
+
+    [enc setComputePipelineState:preduce];
+    [enc setBuffer:partG offset:0 atIndex:0];
+    [enc setBuffer:partB offset:0 atIndex:1];
+    [enc setBuffer:dgamma offset:0 atIndex:2];
+    [enc setBuffer:dbeta offset:0 atIndex:3];
+    [enc setBytes:&cols length:sizeof(int) atIndex:4];
+    [enc setBytes:&chunks length:sizeof(int) atIndex:5];
+    NSUInteger redThreads = MIN((NSUInteger)64, (NSUInteger)preduce.maxTotalThreadsPerThreadgroup);
+    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)cols + redThreads - 1) / redThreads, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(redThreads, 1, 1)];
+    return 1;
+}
+
+static int bbEncodeApflu(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> dy,
+                         id<MTLBuffer> out, int n, float alpha, float beta) {
+    id<MTLComputePipelineState> p = getPipeline(dy ? @"apflu_backward_kernel" : @"apflu_kernel");
+    if (!p || n <= 0) return 0;
+    int idx = 0;
+    [enc setComputePipelineState:p];
+    [enc setBuffer:x offset:0 atIndex:idx++];
+    if (dy) [enc setBuffer:dy offset:0 atIndex:idx++];
+    [enc setBuffer:out offset:0 atIndex:idx++];
+    [enc setBytes:&alpha length:sizeof(float) atIndex:idx++];
+    [enc setBytes:&beta length:sizeof(float) atIndex:idx++];
+    [enc setBytes:&n length:sizeof(int) atIndex:idx++];
+    NSUInteger t = MIN((NSUInteger)256, (NSUInteger)p.maxTotalThreadsPerThreadgroup);
+    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)n + t - 1) / t, 1, 1) threadsPerThreadgroup:MTLSizeMake(t, 1, 1)];
+    return 1;
+}
+
 int metal_library_compile_check(const char* source, char** error_out) {
     @autoreleasepool {
         if (error_out) *error_out = NULL;
@@ -649,8 +790,6 @@ int metal_layernorm(const char* kernel_src, const float* x, const float* gamma, 
     if (error_out) *error_out = NULL;
     @autoreleasepool {
         if (!ensureMetalInit(kernel_src)) return 0;
-        id<MTLComputePipelineState> pipeline = getPipeline(@"layernorm_kernel");
-        if (!pipeline) return 0;
         size_t bytesX = (size_t)rows * (size_t)cols * sizeof(float);
         size_t bytesC = (size_t)cols * sizeof(float);
         id<MTLBuffer> bufX = [gDevice newBufferWithBytes:x length:bytesX options:MTLResourceStorageModeShared];
@@ -660,16 +799,10 @@ int metal_layernorm(const char* kernel_src, const float* x, const float* gamma, 
         if (!bufX || !bufGamma || !bufBeta || !bufY) return 0;
         id<MTLCommandBuffer> cmdBuf = [gQueue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [cmdBuf computeCommandEncoder];
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:bufX offset:0 atIndex:0];
-        [encoder setBuffer:bufGamma offset:0 atIndex:1];
-        [encoder setBuffer:bufBeta offset:0 atIndex:2];
-        [encoder setBuffer:bufY offset:0 atIndex:3];
-        [encoder setBytes:&cols length:sizeof(int) atIndex:4];
-        [encoder setBytes:&eps length:sizeof(float) atIndex:5];
-        NSUInteger threadsPerGroup = MIN((NSUInteger)pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)256);
-        if (threadsPerGroup == 0) threadsPerGroup = 1;
-        [encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadsPerGroup, 1, 1)];
+        if (!bbEncodeLayernorm(encoder, bufX, bufGamma, bufBeta, bufY, rows, cols, eps)) {
+            [encoder endEncoding];
+            return 0;
+        }
         [encoder endEncoding];
         [cmdBuf commit];
         [cmdBuf waitUntilCompleted];
@@ -741,6 +874,31 @@ int metal_activation_backward(const char* kernel_src, int op, const float* x, co
     }
 }
 
+// APFLU forward (dy == NULL) or backward with explicit alpha/beta.
+int metal_apflu(const char* kernel_src, const float* x, const float* dy, float* out, int n,
+                float alpha, float beta, char** error_out) {
+    if (error_out) *error_out = NULL;
+    if (n <= 0) return 1;
+    @autoreleasepool {
+        if (!ensureMetalInit(kernel_src)) return 0;
+        size_t bytes = (size_t)n * sizeof(float);
+        id<MTLBuffer> bufX = [gDevice newBufferWithBytes:x length:bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufDy = dy ? [gDevice newBufferWithBytes:dy length:bytes options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> bufOut = [gDevice newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!bufX || (dy && !bufDy) || !bufOut) return 0;
+        id<MTLCommandBuffer> cmdBuf = [gQueue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [cmdBuf computeCommandEncoder];
+        int ok = bbEncodeApflu(encoder, bufX, bufDy, bufOut, n, alpha, beta);
+        [encoder endEncoding];
+        if (!ok) return 0;
+        [cmdBuf commit];
+        [cmdBuf waitUntilCompleted];
+        if (cmdBuf.status != MTLCommandBufferStatusCompleted) return 0;
+        memcpy(out, [bufOut contents], bytes);
+        return 1;
+    }
+}
+
 int metal_layernorm_backward(const char* kernel_src, const float* dy, const float* x,
                               const float* gamma, const float* beta,
                               float* dx, float* dgamma, float* dbeta,
@@ -748,39 +906,22 @@ int metal_layernorm_backward(const char* kernel_src, const float* dy, const floa
     if (error_out) *error_out = NULL;
     @autoreleasepool {
         if (!ensureMetalInit(kernel_src)) return 0;
-        id<MTLComputePipelineState> pipeline = getPipeline(@"layernorm_backward_kernel");
-        if (!pipeline) return 0;
+        (void)beta;  // the LayerNorm gradient does not depend on beta
         size_t bytesX = (size_t)rows * (size_t)cols * sizeof(float);
         size_t bytesC = (size_t)cols * sizeof(float);
         id<MTLBuffer> bufDy = [gDevice newBufferWithBytes:dy length:bytesX options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufX = [gDevice newBufferWithBytes:x length:bytesX options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufGamma = [gDevice newBufferWithBytes:gamma length:bytesC options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufBeta = [gDevice newBufferWithBytes:beta length:bytesC options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufDx = [gDevice newBufferWithLength:bytesX options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufDgamma = [gDevice newBufferWithLength:bytesC options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufDbeta = [gDevice newBufferWithLength:bytesC options:MTLResourceStorageModeShared];
-        if (!bufDy || !bufX || !bufGamma || !bufBeta || !bufDx || !bufDgamma || !bufDbeta) return 0;
+        if (!bufDy || !bufX || !bufGamma || !bufDx || !bufDgamma || !bufDbeta) return 0;
         id<MTLCommandBuffer> cmdBuf = [gQueue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [cmdBuf computeCommandEncoder];
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:bufDy offset:0 atIndex:0];
-        [encoder setBuffer:bufX offset:0 atIndex:1];
-        [encoder setBuffer:bufGamma offset:0 atIndex:2];
-        [encoder setBuffer:bufBeta offset:0 atIndex:3];
-        [encoder setBuffer:bufDx offset:0 atIndex:4];
-        [encoder setBuffer:bufDgamma offset:0 atIndex:5];
-        [encoder setBuffer:bufDbeta offset:0 atIndex:6];
-        [encoder setBytes:&rows length:sizeof(int) atIndex:7];
-        [encoder setBytes:&cols length:sizeof(int) atIndex:8];
-        [encoder setBytes:&eps length:sizeof(float) atIndex:9];
-        // The kernel uses one thread per row (dx) AND, when id < cols, the same
-        // thread also reduces dgamma/dbeta per column -> the dispatch must cover
-        // max(rows, cols).
-        int gridN = rows > cols ? rows : cols;
-        NSUInteger threadsPerGroup = MIN((NSUInteger)pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)gridN);
-        if (threadsPerGroup == 0) threadsPerGroup = 1;
-        [encoder dispatchThreads:MTLSizeMake((NSUInteger)gridN, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadsPerGroup, 1, 1)];
+        int ok = bbEncodeLayernormBackward(encoder, bufDy, bufX, bufGamma, bufDx, bufDgamma, bufDbeta,
+            rows, cols, eps, ^{ [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers]; });
         [encoder endEncoding];
+        if (!ok) return 0;
         [cmdBuf commit];
         [cmdBuf waitUntilCompleted];
         if (cmdBuf.status != MTLCommandBufferStatusCompleted) return 0;
@@ -2242,22 +2383,8 @@ int metal_layernorm_enc(MetalBufferHandle x, MetalBufferHandle gamma, MetalBuffe
                          MetalBufferHandle y, int rows, int cols, float eps) {
     @autoreleasepool {
         if (!gSessionEncoder) { NSLog(@"[metal_layernorm_enc] metal_session_begin not called"); return 0; }
-        id<MTLComputePipelineState> pipeline = getPipeline(@"layernorm_kernel");
-        if (!pipeline) return 0;
-        id<MTLBuffer> bufX = (__bridge id<MTLBuffer>)x;
-        id<MTLBuffer> bufGamma = (__bridge id<MTLBuffer>)gamma;
-        id<MTLBuffer> bufBeta = (__bridge id<MTLBuffer>)beta;
-        id<MTLBuffer> bufY = (__bridge id<MTLBuffer>)y;
-        [gSessionEncoder setComputePipelineState:pipeline];
-        [gSessionEncoder setBuffer:bufX offset:0 atIndex:0];
-        [gSessionEncoder setBuffer:bufGamma offset:0 atIndex:1];
-        [gSessionEncoder setBuffer:bufBeta offset:0 atIndex:2];
-        [gSessionEncoder setBuffer:bufY offset:0 atIndex:3];
-        [gSessionEncoder setBytes:&cols length:sizeof(int) atIndex:4];
-        [gSessionEncoder setBytes:&eps length:sizeof(float) atIndex:5];
-        NSUInteger threadsPerGroup = MIN((NSUInteger)pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)256);
-        if (threadsPerGroup == 0) threadsPerGroup = 1;
-        [gSessionEncoder dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadsPerGroup, 1, 1)];
+        if (!bbEncodeLayernorm(gSessionEncoder, (__bridge id<MTLBuffer>)x, (__bridge id<MTLBuffer>)gamma,
+                               (__bridge id<MTLBuffer>)beta, (__bridge id<MTLBuffer>)y, rows, cols, eps)) return 0;
         sessionBarrier();  // CHANGED: see the explanation in metal_matmul_enc
         return 1;
     }
@@ -3144,30 +3271,10 @@ int metal_layernorm_backward_enc(MetalBufferHandle dy, MetalBufferHandle x,
                                   int rows, int cols, float eps) {
     @autoreleasepool {
         if (!gSessionEncoder) { NSLog(@"[metal_layernorm_backward_enc] metal_session_begin not called"); return 0; }
-        id<MTLComputePipelineState> pipeline = getPipeline(@"layernorm_backward_kernel");
-        if (!pipeline) return 0;
-        id<MTLBuffer> bufDy = (__bridge id<MTLBuffer>)dy;
-        id<MTLBuffer> bufX = (__bridge id<MTLBuffer>)x;
-        id<MTLBuffer> bufGamma = (__bridge id<MTLBuffer>)gamma;
-        id<MTLBuffer> bufBeta = (__bridge id<MTLBuffer>)beta;
-        id<MTLBuffer> bufDx = (__bridge id<MTLBuffer>)dx;
-        id<MTLBuffer> bufDgamma = (__bridge id<MTLBuffer>)dgamma;
-        id<MTLBuffer> bufDbeta = (__bridge id<MTLBuffer>)dbeta;
-        [gSessionEncoder setComputePipelineState:pipeline];
-        [gSessionEncoder setBuffer:bufDy offset:0 atIndex:0];
-        [gSessionEncoder setBuffer:bufX offset:0 atIndex:1];
-        [gSessionEncoder setBuffer:bufGamma offset:0 atIndex:2];
-        [gSessionEncoder setBuffer:bufBeta offset:0 atIndex:3];
-        [gSessionEncoder setBuffer:bufDx offset:0 atIndex:4];
-        [gSessionEncoder setBuffer:bufDgamma offset:0 atIndex:5];
-        [gSessionEncoder setBuffer:bufDbeta offset:0 atIndex:6];
-        [gSessionEncoder setBytes:&rows length:sizeof(int) atIndex:7];
-        [gSessionEncoder setBytes:&cols length:sizeof(int) atIndex:8];
-        [gSessionEncoder setBytes:&eps length:sizeof(float) atIndex:9];
-        int gridN = rows > cols ? rows : cols;
-        NSUInteger threadsPerGroup = MIN((NSUInteger)pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)gridN);
-        if (threadsPerGroup == 0) threadsPerGroup = 1;
-        [gSessionEncoder dispatchThreads:MTLSizeMake((NSUInteger)gridN, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadsPerGroup, 1, 1)];
+        (void)beta;  // the LayerNorm gradient does not depend on beta
+        if (!bbEncodeLayernormBackward(gSessionEncoder, (__bridge id<MTLBuffer>)dy, (__bridge id<MTLBuffer>)x,
+                (__bridge id<MTLBuffer>)gamma, (__bridge id<MTLBuffer>)dx, (__bridge id<MTLBuffer>)dgamma,
+                (__bridge id<MTLBuffer>)dbeta, rows, cols, eps, ^{ sessionBarrier(); })) return 0;
         sessionBarrier();
         return 1;
     }

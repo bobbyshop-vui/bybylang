@@ -528,6 +528,211 @@ kernel void layernorm_backward_kernel(
 }
 
 // ============================================================
+// LAYERNORM - row kernels used by metal_shim (forward + backward).
+// *_simd_kernel: one simdgroup per row, several rows per threadgroup,
+// simd_sum reductions with no threadgroup memory and no barriers (Apple GPUs).
+// *_tg_kernel: one threadgroup per row with a threadgroup-memory tree
+// reduction (Intel/AMD Macs). Both use two-pass statistics.
+// ============================================================
+kernel void layernorm_simd_kernel(
+    device const float* x [[buffer(0)]],
+    device const float* gamma [[buffer(1)]],
+    device const float* beta [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    device const int& cols [[buffer(4)]],
+    device const float& eps [[buffer(5)]],
+    device const int& rows [[buffer(6)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]]
+) {
+    uint row = tg * nsg + sg;
+    if (row >= uint(rows)) return;  // uniform per simdgroup
+    uint n = uint(cols);
+    uint off = row * n;
+    float s = 0.0f;
+    for (uint c = lane; c < n; c += width) s += x[off + c];
+    float mean = simd_sum(s) / float(n);
+    float v = 0.0f;
+    for (uint c = lane; c < n; c += width) { float d = x[off + c] - mean; v += d * d; }
+    float invStd = 1.0f / sqrt(simd_sum(v) / float(n) + eps);
+    for (uint c = lane; c < n; c += width)
+        y[off + c] = (x[off + c] - mean) * invStd * gamma[c] + beta[c];
+}
+
+kernel void layernorm_bwd_dx_simd_kernel(
+    device const float* dy [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device const float* gamma [[buffer(2)]],
+    device float* stats [[buffer(3)]],
+    device float* dx [[buffer(4)]],
+    device const int& rows [[buffer(5)]],
+    device const int& cols [[buffer(6)]],
+    device const float& eps [[buffer(7)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]]
+) {
+    uint row = tg * nsg + sg;
+    if (row >= uint(rows)) return;  // uniform per simdgroup
+    uint n = uint(cols);
+    uint off = row * n;
+    float invCols = 1.0f / float(n);
+    float s = 0.0f;
+    for (uint c = lane; c < n; c += width) s += x[off + c];
+    float mean = simd_sum(s) * invCols;
+    float v = 0.0f;
+    for (uint c = lane; c < n; c += width) { float d = x[off + c] - mean; v += d * d; }
+    float inv = 1.0f / sqrt(simd_sum(v) * invCols + eps);
+    float s1 = 0.0f, s2 = 0.0f;
+    for (uint c = lane; c < n; c += width) {
+        float xh = (x[off + c] - mean) * inv;
+        float dyg = dy[off + c] * gamma[c];
+        s1 += dyg; s2 += dyg * xh;
+    }
+    s1 = simd_sum(s1) * invCols;
+    s2 = simd_sum(s2) * invCols;
+    for (uint c = lane; c < n; c += width) {
+        float xh = (x[off + c] - mean) * inv;
+        float dyg = dy[off + c] * gamma[c];
+        dx[off + c] = inv * (dyg - s1 - xh * s2);
+    }
+    if (lane == 0) { stats[2 * row] = mean; stats[2 * row + 1] = inv; }
+}
+
+// Tree sum over the threadgroup; `red` holds BB_WG floats, tgSize <= BB_WG.
+static inline float tgRowSum(threadgroup float* red, float v, uint tid, uint tgSize) {
+    red[tid] = v;
+    for (uint idx = tid + tgSize; idx < BB_WG; idx += tgSize) red[idx] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = BB_WG / 2; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float total = red[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+kernel void layernorm_bwd_dx_tg_kernel(
+    device const float* dy [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device const float* gamma [[buffer(2)]],
+    device float* stats [[buffer(3)]],
+    device float* dx [[buffer(4)]],
+    device const int& rows [[buffer(5)]],
+    device const int& cols [[buffer(6)]],
+    device const float& eps [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    threadgroup float red[BB_WG];
+    if (row >= uint(rows)) return;  // uniform per threadgroup
+    uint n = uint(cols);
+    uint off = row * n;
+    float invCols = 1.0f / float(n);
+    float s = 0.0f;
+    for (uint c = tid; c < n; c += tgSize) s += x[off + c];
+    float mean = tgRowSum(red, s, tid, tgSize) * invCols;
+    float v = 0.0f;
+    for (uint c = tid; c < n; c += tgSize) { float d = x[off + c] - mean; v += d * d; }
+    float inv = 1.0f / sqrt(tgRowSum(red, v, tid, tgSize) * invCols + eps);
+    float s1 = 0.0f, s2 = 0.0f;
+    for (uint c = tid; c < n; c += tgSize) {
+        float xh = (x[off + c] - mean) * inv;
+        float dyg = dy[off + c] * gamma[c];
+        s1 += dyg; s2 += dyg * xh;
+    }
+    s1 = tgRowSum(red, s1, tid, tgSize) * invCols;
+    s2 = tgRowSum(red, s2, tid, tgSize) * invCols;
+    for (uint c = tid; c < n; c += tgSize) {
+        float xh = (x[off + c] - mean) * inv;
+        float dyg = dy[off + c] * gamma[c];
+        dx[off + c] = inv * (dyg - s1 - xh * s2);
+    }
+    if (tid == 0) { stats[2 * row] = mean; stats[2 * row + 1] = inv; }
+}
+
+// Partial dgamma/dbeta: thread (c, chunk) sums rows [chunk*chunkRows, ...)
+// of column c (coalesced across c); layernorm_bwd_reduce_kernel sums chunks.
+kernel void layernorm_bwd_params_kernel(
+    device const float* dy [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device const float* stats [[buffer(2)]],
+    device float* partG [[buffer(3)]],
+    device float* partB [[buffer(4)]],
+    device const int& rows [[buffer(5)]],
+    device const int& cols [[buffer(6)]],
+    device const int& chunkRows [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x, chunk = gid.y;
+    uint n = uint(cols);
+    if (c >= n) return;
+    uint r0 = chunk * uint(chunkRows);
+    uint r1 = min(uint(rows), r0 + uint(chunkRows));
+    float g = 0.0f, b = 0.0f;
+    for (uint r = r0; r < r1; ++r) {
+        float d = dy[r * n + c];
+        float xh = (x[r * n + c] - stats[2 * r]) * stats[2 * r + 1];
+        g += d * xh; b += d;
+    }
+    partG[chunk * n + c] = g;
+    partB[chunk * n + c] = b;
+}
+
+kernel void layernorm_bwd_reduce_kernel(
+    device const float* partG [[buffer(0)]],
+    device const float* partB [[buffer(1)]],
+    device float* dgamma [[buffer(2)]],
+    device float* dbeta [[buffer(3)]],
+    device const int& cols [[buffer(4)]],
+    device const int& chunks [[buffer(5)]],
+    uint c [[thread_position_in_grid]]
+) {
+    uint n = uint(cols);
+    if (c >= n) return;
+    float g = 0.0f, b = 0.0f;
+    for (uint k = 0; k < uint(chunks); ++k) { g += partG[k * n + c]; b += partB[k * n + c]; }
+    dgamma[c] = g;
+    dbeta[c] = b;
+}
+
+// APFLU with explicit alpha/beta: x>0 -> x*(1+alpha*x); x<=0 -> beta*x*exp(x).
+kernel void apflu_kernel(
+    device const float* x [[buffer(0)]],
+    device float* y [[buffer(1)]],
+    device const float& alpha [[buffer(2)]],
+    device const float& beta [[buffer(3)]],
+    device const int& n [[buffer(4)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (id >= uint(n)) return;
+    float v = x[id];
+    y[id] = v > 0.0f ? v * (1.0f + alpha * v) : beta * v * exp(v);
+}
+
+// APFLU derivative: x>0 -> dy*(1+2*alpha*x); x<=0 -> dy*beta*exp(x)*(1+x).
+kernel void apflu_backward_kernel(
+    device const float* x [[buffer(0)]],
+    device const float* dy [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    device const float& alpha [[buffer(3)]],
+    device const float& beta [[buffer(4)]],
+    device const int& n [[buffer(5)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (id >= uint(n)) return;
+    float v = x[id];
+    dx[id] = v > 0.0f ? dy[id] * (1.0f + 2.0f * alpha * v) : dy[id] * beta * exp(v) * (1.0f + v);
+}
+
+// ============================================================
 // EMBEDDING LOOKUP
 // ============================================================
 kernel void embedding_lookup_kernel(

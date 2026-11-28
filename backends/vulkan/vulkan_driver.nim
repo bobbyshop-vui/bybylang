@@ -1910,11 +1910,10 @@ proc vulkanSessionUpload*(data: seq[float32]): VulkanBufferHandle  {.apiHooked.}
     result = acquirePooled(pkDevice, bytes)
     if data.len > 0: stagedUpload(result, unsafeAddr data[0], bytes)
     return
-  let (buf, mem) = createHostVisibleBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
-  if data.len > 0:
-    var dataVar = data
-    uploadToBuffer(mem, addr dataVar[0], bytes)
-  result = VulkanBufferHandle(buf: buf, mem: mem, sizeBytes: bytes)
+  # Host-visible scratch (iGPU / unified memory): a pooled, persistently mapped
+  # buffer, so an upload is one memcpy instead of vkAllocateMemory + map/unmap.
+  result = acquirePooled(pkUpload, bytes)
+  if data.len > 0: copyMem(result.mapped, unsafeAddr data[0], int(bytes))
 
 proc vulkanSessionAllocScratch*(n: int): VulkanBufferHandle  {.apiHooked.}=
   ## Caller owns the handle: free with vulkanSessionFree AFTER sessionEnd
@@ -1925,8 +1924,8 @@ proc vulkanSessionAllocScratch*(n: int): VulkanBufferHandle  {.apiHooked.}=
   let bytes = uint64(max(n, 0) * sizeof(float32))
   if gScratchDeviceLocal:
     return acquirePooled(pkDevice, bytes)
-  let (buf, mem) = createHostVisibleBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
-  result = VulkanBufferHandle(buf: buf, mem: mem, sizeBytes: bytes)
+  # Pooled, persistently mapped and host-cached: outputs are read back by the CPU.
+  result = acquirePooled(pkReadback, bytes)
 
 proc registerInternalScratch*(h: VulkanBufferHandle)  {.apiHooked.}=
   ## multiBuf dummy only — destroyed in vulkanSessionEnd. Do not register
@@ -1940,6 +1939,7 @@ proc vulkanSessionRead*(h: VulkanBufferHandle, n: int): seq[float32]  {.apiHooke
   result = newSeq[float32](n)
   if n > 0:
     if h.deviceOnly: stagedRead(h, addr result[0], uint64(n * sizeof(float32)))
+    elif h.mapped != nil: copyMem(addr result[0], h.mapped, n * sizeof(float32))
     else: readFromBuffer(h.mem, addr result[0], uint64(n * sizeof(float32)))
 
 proc vulkanSessionFree*(h: var VulkanBufferHandle)  {.apiHooked.}=
@@ -2785,9 +2785,15 @@ proc vulkanSessionRmsnormEnc*(x, gamma: VulkanBufferHandle, y: var VulkanBufferH
   var pc = (cols: int32(cols), eps: eps)
   dispatchGeneric("rmsnorm", [x, gamma, y], addr pc, 8, uint32(rows), 1, 1)
 
+proc rowGroups(rows: int): uint32 =
+  ## Workgroups (256 invocations) for the subgroup-per-row norm kernels: one
+  ## row per 32-wide subgroup; the kernels' grid-stride loop covers any other
+  ## subgroup size and the 65535 cap.
+  uint32(max(1, min((rows + 7) div 8, 65535)))
+
 proc vulkanSessionLayernormEnc*(x, gamma, beta: VulkanBufferHandle, y: var VulkanBufferHandle, rows, cols: int, eps: float32): bool  {.apiHooked.}=
-  var pc = (cols: int32(cols), eps: eps)
-  dispatchGeneric("layernorm", [x, gamma, beta, y], addr pc, 8, uint32(rows), 1, 1)
+  var pc: tuple[cols: int32, eps: float32, rows: int32] = (int32(cols), eps, int32(rows))
+  dispatchGeneric("layernorm", [x, gamma, beta, y], addr pc, 12, rowGroups(rows), 1, 1)
 
 proc vulkanSessionMatmulEnc*(a, b: VulkanBufferHandle, c: var VulkanBufferHandle, M, K, N: int): bool  {.apiHooked.}=
   var pc = [int32(M), int32(K), int32(N)]
@@ -3488,14 +3494,24 @@ proc vulkanSessionApfluBackwardEnc*(x, dy: VulkanBufferHandle, dx: var VulkanBuf
 proc vulkanSessionLayernormBackwardEnc*(dy, x, gamma: VulkanBufferHandle,
                                          dx, dgamma, dbeta: var VulkanBufferHandle,
                                          rows, cols: int, eps: float32): bool  {.apiHooked.}=
+  ## dx (+ per-row mean/invStd) with one workgroup per row, then dgamma/dbeta
+  ## as per-chunk column partials reduced by a second small pass.
+  let chunkRows = max(64, (rows + 65534) div 65535)  # chunk count fits the y limit
+  let chunks = (rows + chunkRows - 1) div chunkRows
   var stats = vulkanSessionAllocScratch(2 * rows)
   registerInternalScratch(stats)
+  var partG = vulkanSessionAllocScratch(chunks * cols)
+  registerInternalScratch(partG)
+  var partB = vulkanSessionAllocScratch(chunks * cols)
+  registerInternalScratch(partB)
   var pcs: tuple[rows, cols: int32, eps: float32] = (int32(rows), int32(cols), eps)
-  if not dispatchGeneric("layernorm_bwd_stats", [x, stats], addr pcs, 12, uint32((rows + 63) div 64), 1, 1): return false
-  var pc2 = [int32(rows), int32(cols)]
-  if not dispatchGeneric("layernorm_bwd_dx", [dy, x, gamma, stats, dx], addr pc2[0], 8,
-                         uint32((rows + 63) div 64), 1, 1): return false
-  dispatchGeneric("layernorm_bwd_params", [dy, x, stats, dgamma, dbeta], addr pc2[0], 8,
+  if not dispatchGeneric("layernorm_bwd_dx", [dy, x, gamma, stats, dx], addr pcs, 12,
+                         rowGroups(rows), 1, 1): return false
+  var pcp = [int32(rows), int32(cols), int32(chunkRows)]
+  if not dispatchGeneric("layernorm_bwd_params", [dy, x, stats, partG, partB], addr pcp[0], 12,
+                         uint32((cols + 63) div 64), uint32(chunks), 1): return false
+  var pcr = [int32(cols), int32(chunks)]
+  dispatchGeneric("layernorm_bwd_reduce", [partG, partB, dgamma, dbeta], addr pcr[0], 8,
                   uint32((cols + 63) div 64), 1, 1)
 
 proc vulkanSessionSplitSliceEnc*(src: VulkanBufferHandle, dst: var VulkanBufferHandle,
@@ -3589,55 +3605,68 @@ proc vulkanSoftmax*(x: seq[float32], rows, cols: int): seq[float32]  {.apiHooked
   vulkanSessionFree(bufX)
   vulkanSessionFree(bufY)
 
+proc queueReadback(h: VulkanBufferHandle; n: int): VulkanBufferHandle =
+  ## Inside the open session: a device-only buffer is copied into a pooled
+  ## host-cached buffer as part of the session, so the host reads it right
+  ## after vulkanSessionEnd without another submit + fence (stagedRead).
+  ## Host-visible buffers are returned unchanged.
+  if not h.deviceOnly or n <= 0: return h
+  result = acquirePooled(pkReadback, uint64(n * sizeof(float32)))
+  recordSessionCopy(h.buf, result.buf, 0, 0, uint64(n * sizeof(float32)))
+
+proc takeReadback(h, stage: VulkanBufferHandle; n: int): seq[float32] =
+  ## The host copy of `h` after the session that queued `stage` completed.
+  if stage.buf == h.buf: return vulkanSessionRead(h, n)
+  result = newSeq[float32](n)
+  if n > 0: copyMem(addr result[0], stage.mapped, n * sizeof(float32))
+  releaseBuffer(stage)
+
 proc vulkanLayernorm*(x, gamma, beta: seq[float32], rows, cols: int, eps: float32): seq[float32]  {.apiHooked.}=
-  ## CPU fallback - there is no kernels/layernorm.comp yet (only rmsnorm.comp).
-  result = newSeq[float32](rows * cols)
-  for r in 0 ..< rows:
-    let base = r * cols
-    var mean = 0.0'f32
-    for c in 0 ..< cols: mean += x[base + c]
-    mean /= float32(cols)
-    var variance = 0.0'f32
-    for c in 0 ..< cols:
-      let d = x[base + c] - mean
-      variance += d * d
-    variance /= float32(cols)
-    let invStd = 1.0'f32 / sqrt(variance + eps)
-    for c in 0 ..< cols:
-      result[base + c] = gamma[c] * (x[base + c] - mean) * invStd + beta[c]
+  ## GPU LayerNorm (layernorm.comp, subgroup reductions, one workgroup per row).
+  let n = rows * cols
+  gpuCheck(vulkanSessionBegin(), "vulkanLayernorm: session begin failed")
+  var bufX = vulkanSessionUpload(x)
+  var bufG = vulkanSessionUpload(gamma)
+  var bufB = vulkanSessionUpload(beta)
+  var bufY = vulkanSessionAllocScratch(n)
+  let ok = vulkanSessionLayernormEnc(bufX, bufG, bufB, bufY, rows, cols, eps)
+  let stY = queueReadback(bufY, n)
+  discard vulkanSessionHostReadBarrier()
+  gpuCheck(vulkanSessionEnd(), "vulkanLayernorm: session end failed")
+  gpuCheck(ok, "vulkanLayernorm: dispatch failed")
+  result = takeReadback(bufY, stY, n)
+  vulkanSessionFree(bufX)
+  vulkanSessionFree(bufG)
+  vulkanSessionFree(bufB)
+  vulkanSessionFree(bufY)
 
 proc vulkanLayernormBackward*(dy, x, gamma, beta: seq[float32], rows, cols: int, eps: float32): tuple[dx, dgamma, dbeta: seq[float32]]  {.apiHooked.}=
-  ## CPU fallback - the standard LayerNorm backward formula, same results
-  ## as cudaLayernormBackward/metalLayernormBackward.
-  var dx = newSeq[float32](rows * cols)
-  var dgamma = newSeq[float32](cols)
-  var dbeta = newSeq[float32](cols)
-  for r in 0 ..< rows:
-    let base = r * cols
-    var mean = 0.0'f32
-    for c in 0 ..< cols: mean += x[base + c]
-    mean /= float32(cols)
-    var variance = 0.0'f32
-    for c in 0 ..< cols:
-      let d = x[base + c] - mean
-      variance += d * d
-    variance /= float32(cols)
-    let invStd = 1.0'f32 / sqrt(variance + eps)
-    var xhat = newSeq[float32](cols)
-    for c in 0 ..< cols:
-      xhat[c] = (x[base + c] - mean) * invStd
-    var sumDyG = 0.0'f32
-    var sumDyGXhat = 0.0'f32
-    for c in 0 ..< cols:
-      let dyg = dy[base + c] * gamma[c]
-      sumDyG += dyg
-      sumDyGXhat += dyg * xhat[c]
-      dgamma[c] += dy[base + c] * xhat[c]
-      dbeta[c] += dy[base + c]
-    for c in 0 ..< cols:
-      let dyg = dy[base + c] * gamma[c]
-      dx[base + c] = invStd * (dyg - sumDyG / float32(cols) - xhat[c] * sumDyGXhat / float32(cols))
-  result = (dx, dgamma, dbeta)
+  ## GPU LayerNorm backward: layernorm_bwd_dx (one workgroup per row) plus
+  ## chunked dgamma/dbeta partials and their reduction, in one session.
+  let n = rows * cols
+  gpuCheck(vulkanSessionBegin(), "vulkanLayernormBackward: session begin failed")
+  var bufDy = vulkanSessionUpload(dy)
+  var bufX = vulkanSessionUpload(x)
+  var bufG = vulkanSessionUpload(gamma)
+  var bufDx = vulkanSessionAllocScratch(n)
+  var bufDg = vulkanSessionAllocScratch(cols)
+  var bufDb = vulkanSessionAllocScratch(cols)
+  let ok = vulkanSessionLayernormBackwardEnc(bufDy, bufX, bufG, bufDx, bufDg, bufDb, rows, cols, eps)
+  let stDx = queueReadback(bufDx, n)
+  let stDg = queueReadback(bufDg, cols)
+  let stDb = queueReadback(bufDb, cols)
+  discard vulkanSessionHostReadBarrier()
+  gpuCheck(vulkanSessionEnd(), "vulkanLayernormBackward: session end failed")
+  gpuCheck(ok, "vulkanLayernormBackward: dispatch failed")
+  result.dx = takeReadback(bufDx, stDx, n)
+  result.dgamma = takeReadback(bufDg, stDg, cols)
+  result.dbeta = takeReadback(bufDb, stDb, cols)
+  vulkanSessionFree(bufDy)
+  vulkanSessionFree(bufX)
+  vulkanSessionFree(bufG)
+  vulkanSessionFree(bufDx)
+  vulkanSessionFree(bufDg)
+  vulkanSessionFree(bufDb)
 
 proc vulkanEmbeddingLookup*(table: seq[float32], indices: seq[int32], vocab, dim: int): seq[float32]  {.apiHooked.}=
   ## CPU fallback - a simple gather, fast enough without the GPU.
@@ -3649,26 +3678,39 @@ proc vulkanEmbeddingLookup*(table: seq[float32], indices: seq[int32], vocab, dim
       result[i * dim + d] = table[idx * dim + d]
 
 proc vulkanApflu*(x: seq[float32], alpha, beta: float32): seq[float32]  {.apiHooked.}=
-  ## CPU fallback - exactly the vecop_apflu formula in cuda kernels/vecop.ptx:
-  ## x>0 -> x*(1+alpha*x); x<=0 -> beta*x*exp(x).
-  result = newSeq[float32](x.len)
-  for i in 0 ..< x.len:
-    let v = x[i]
-    if v > 0.0'f32:
-      result[i] = v * (1.0'f32 + alpha * v)
-    else:
-      result[i] = beta * v * exp(v)
+  ## GPU APFLU (apflu.comp): x>0 -> x*(1+alpha*x); x<=0 -> beta*x*exp(x).
+  let n = x.len
+  if n == 0: return
+  gpuCheck(vulkanSessionBegin(), "vulkanApflu: session begin failed")
+  var bufX = vulkanSessionUpload(x)
+  var bufY = vulkanSessionAllocScratch(n)
+  let ok = vulkanSessionApfluEnc(bufX, bufY, n, alpha, beta)
+  let stY = queueReadback(bufY, n)
+  discard vulkanSessionHostReadBarrier()
+  gpuCheck(vulkanSessionEnd(), "vulkanApflu: session end failed")
+  gpuCheck(ok, "vulkanApflu: dispatch failed")
+  result = takeReadback(bufY, stY, n)
+  vulkanSessionFree(bufX)
+  vulkanSessionFree(bufY)
 
 proc vulkanApfluBackward*(x, dy: seq[float32], alpha, beta: float32): seq[float32]  {.apiHooked.}=
-  ## CPU fallback - the APFLU derivative: x>0 -> dy*(1+2*alpha*x);
+  ## GPU APFLU derivative (apflu_bwd.comp): x>0 -> dy*(1+2*alpha*x);
   ## x<=0 -> dy*beta*exp(x)*(1+x).
-  result = newSeq[float32](x.len)
-  for i in 0 ..< x.len:
-    let v = x[i]
-    if v > 0.0'f32:
-      result[i] = dy[i] * (1.0'f32 + 2.0'f32 * alpha * v)
-    else:
-      result[i] = dy[i] * beta * exp(v) * (1.0'f32 + v)
+  let n = x.len
+  if n == 0: return
+  gpuCheck(vulkanSessionBegin(), "vulkanApfluBackward: session begin failed")
+  var bufX = vulkanSessionUpload(x)
+  var bufDy = vulkanSessionUpload(dy)
+  var bufDx = vulkanSessionAllocScratch(n)
+  let ok = vulkanSessionApfluBackwardEnc(bufX, bufDy, bufDx, n, alpha, beta)
+  let stDx = queueReadback(bufDx, n)
+  discard vulkanSessionHostReadBarrier()
+  gpuCheck(vulkanSessionEnd(), "vulkanApfluBackward: session end failed")
+  gpuCheck(ok, "vulkanApfluBackward: dispatch failed")
+  result = takeReadback(bufDx, stDx, n)
+  vulkanSessionFree(bufX)
+  vulkanSessionFree(bufDy)
+  vulkanSessionFree(bufDx)
 
 proc vulkanAttentionFused*(q, k, v, mask: seq[float32], B, H, S, D: int, scale: float32): tuple[o, s_matrix: seq[float32]]  {.apiHooked.}=
   ## Real GPU through kernels/attention_fused.comp (session Enc) - the mask

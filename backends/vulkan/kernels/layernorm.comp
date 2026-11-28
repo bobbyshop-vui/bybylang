@@ -1,49 +1,34 @@
 #version 450
-// layernorm.comp - exact mirror of layernorm_kernel (vecop_matmul.metal).
-// Same reduction scheme as rmsnorm.comp (proven on hardware); the differences:
-// it computes mean + variance (instead of only meanSq) and adds beta (bias) at the end.
-#define BB_WG 256
-layout(local_size_x = BB_WG) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// layernorm.comp - y = (x - mean) * invStd * gamma + beta, one SUBGROUP per row
+// (the Vulkan counterpart of Metal's layernorm_simd_kernel): subgroupAdd
+// reductions only, no shared memory and no barriers. Subgroups walk the rows
+// with a grid stride, so any hardware subgroup size (8/16/32/64) and any
+// dispatch size cover every row. Two-pass statistics: mean, then mean((x-mean)^2).
+layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer BufX     { float x[]; };
 layout(std430, binding = 1) readonly buffer BufGamma { float gamma[]; };
 layout(std430, binding = 2) readonly buffer BufBeta  { float beta[]; };
 layout(std430, binding = 3) writeonly buffer BufY    { float y[]; };
-layout(push_constant) uniform PC { int cols; float eps; } pc;
-
-shared float red[BB_WG];
+layout(push_constant) uniform PC { int cols; float eps; int rows; } pc;
 
 void main() {
-    uint row = gl_WorkGroupID.x;
-    uint tid = gl_LocalInvocationID.x;
-    uint off = row * uint(pc.cols);
-
-    float sum = 0.0, sumSq = 0.0;
-    for (int c = int(tid); c < pc.cols; c += BB_WG) {
-        float v = x[off + c];
-        sum += v;
-        sumSq += v * v;
-    }
-    red[tid] = sum;
-    barrier();
-    for (uint s = BB_WG / 2u; s > 0u; s >>= 1u) {
-        if (tid < s) red[tid] += red[tid + s];
-        barrier();
-    }
-    float mean = red[0] / float(pc.cols);
-    barrier();
-
-    red[tid] = sumSq;
-    barrier();
-    for (uint s = BB_WG / 2u; s > 0u; s >>= 1u) {
-        if (tid < s) red[tid] += red[tid + s];
-        barrier();
-    }
-    float meanSq = red[0] / float(pc.cols);
-    float variance = meanSq - mean * mean;
-    float invStd = 1.0 / sqrt(variance + pc.eps);
-    barrier();
-
-    for (int c = int(tid); c < pc.cols; c += BB_WG) {
-        y[off + c] = (x[off + c] - mean) * invStd * gamma[c] + beta[c];
+    uint lane = gl_SubgroupInvocationID;
+    uint width = gl_SubgroupSize;
+    uint cols = uint(pc.cols);
+    float invCols = 1.0 / float(cols);
+    uint stride = gl_NumWorkGroups.x * gl_NumSubgroups;
+    for (uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+         row < uint(pc.rows); row += stride) {   // uniform per subgroup
+        uint off = row * cols;
+        float s = 0.0;
+        for (uint c = lane; c < cols; c += width) s += x[off + c];
+        float mean = subgroupAdd(s) * invCols;
+        float v = 0.0;
+        for (uint c = lane; c < cols; c += width) { float d = x[off + c] - mean; v += d * d; }
+        float invStd = 1.0 / sqrt(subgroupAdd(v) * invCols + pc.eps);
+        for (uint c = lane; c < cols; c += width)
+            y[off + c] = (x[off + c] - mean) * invStd * gamma[c] + beta[c];
     }
 }
