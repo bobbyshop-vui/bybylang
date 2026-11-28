@@ -30,6 +30,11 @@ when defined(macosx):
   proc metal_register_q4_sg_source_c(source: cstring) {.importc: "metal_register_q4_sg_source", header: "metal_shim.h".}
   metal_register_q4_sg_source_c(kQ4SgSrc.cstring)
 
+  ## FP32 simdgroup_matrix GEMM for training (Apple7+ only, compiled on demand).
+  const kF32SgSrc = staticRead(metalDir / "kernels" / "gemm_f32_sg.metal")
+  proc metal_register_f32_sg_source_c(source: cstring) {.importc: "metal_register_f32_sg_source", header: "metal_shim.h".}
+  metal_register_f32_sg_source_c(kF32SgSrc.cstring)
+
   proc metal_available_c(): cint {.importc: "metal_available", header: "metal_shim.h".}
   proc metal_is_apple_gpu_c(): cint {.importc: "metal_is_apple_gpu", header: "metal_shim.h".}
   proc metalIsAppleGpu*(): bool  {.apiHooked.}= metal_is_apple_gpu_c() != 0

@@ -452,11 +452,91 @@ int metal_vecop(const char* kernel_src, int op, const float* a, const float* b, 
     }
 }
 
+// simdgroup_matrix FP32 GEMM (kernels/gemm_f32_sg.metal) for training on Apple7+ GPUs
+// (M1/A14 and newer). The source is registered from Nim and compiled once into its own
+// library, only on such a GPU, so Intel/AMD Macs keep the older kernels.
+// BYBY_F32_NO_SG=1 turns it off; BYBY_F32_SG_COMPILE_CHECK=1 compiles it on any GPU
+// (without using it) to catch syntax errors.
+static const char *gF32SgSource = NULL;
+void metal_register_f32_sg_source(const char *source) { gF32SgSource = source; }
+
+static id<MTLComputePipelineState> f32SgPipeline(int transposeB) {
+    static int state = 0;   // 0 untried, 1 ready, -1 unavailable
+    static id<MTLComputePipelineState> pso[2];
+    if (state == 0) {
+        state = -1;
+        BOOL apple = NO;
+        if (@available(macOS 10.15, *)) apple = gDevice && [gDevice supportsFamily:MTLGPUFamilyApple7];
+        const BOOL compileOnly = !apple && getenv("BYBY_F32_SG_COMPILE_CHECK") != NULL;
+        if (gF32SgSource && gDevice && !getenv("BYBY_F32_NO_SG") && (apple || compileOnly)) {
+            NSError *error = nil;
+            id<MTLLibrary> lib = [gDevice newLibraryWithSource:[NSString stringWithUTF8String:gF32SgSource]
+                options:nil error:&error];
+            if (!lib) NSLog(@"[f32-sg] library compile failed: %@", error);
+            else if (compileOnly) NSLog(@"[f32-sg] library compiled (compile check only)");
+            else {
+                NSString *names[2] = {@"gemm_f32_sg_nn", @"gemm_f32_sg_nt"};
+                BOOL ok = YES;
+                for (int i = 0; i < 2 && ok; ++i) {
+                    id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
+                    pso[i] = fn ? bbNewPSO(fn, &error) : nil;
+                    ok = pso[i] && pso[i].maxTotalThreadsPerThreadgroup >= 128;
+                }
+                if (ok) state = 1;
+                else NSLog(@"[f32-sg] pipeline failed: %@", error);
+            }
+        }
+    }
+    return state > 0 ? pso[transposeB ? 1 : 0] : nil;
+}
+
+// One 32 x 32 output tile per 128-thread group. A single row would waste 31/32 of
+// the tile, so tiny m stays on the GEMV-friendly kernels.
+static BOOL f32SgUsable(int m, int k, int n) { return m >= 8 && k > 0 && n > 0; }
+
+static void f32SgEncode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso,
+                        id<MTLBuffer> a, id<MTLBuffer> b, NSUInteger bOffsetBytes, id<MTLBuffer> c,
+                        int m, int k, int n) {
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:a offset:0 atIndex:0];
+    [enc setBuffer:b offset:bOffsetBytes atIndex:1];
+    [enc setBuffer:c offset:0 atIndex:2];
+    [enc setBytes:&m length:sizeof(int) atIndex:3];
+    [enc setBytes:&k length:sizeof(int) atIndex:4];
+    [enc setBytes:&n length:sizeof(int) atIndex:5];
+    MTLSize groups = MTLSizeMake(((NSUInteger)n + 31) / 32, ((NSUInteger)m + 31) / 32, 1);
+    [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
 int metal_matmul(const char* kernel_src, const float* a, const float* b, float* c, int m, int k, int n, char** error_out) {
     @autoreleasepool {
         if (!ensureMetalInit(kernel_src)) {
             if (error_out) *error_out = strdup("ensureMetalInit failed");
             return 0;
+        }
+
+        id<MTLComputePipelineState> sg = f32SgUsable(m, k, n) ? f32SgPipeline(0) : nil;
+        if (sg) {
+            size_t bytesA = (size_t)m * (size_t)k * sizeof(float);
+            size_t bytesB = (size_t)k * (size_t)n * sizeof(float);
+            size_t bytesC = (size_t)m * (size_t)n * sizeof(float);
+            id<MTLBuffer> bufA = [gDevice newBufferWithBytes:a length:bytesA options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bufB = [gDevice newBufferWithBytes:b length:bytesB options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bufC = [gDevice newBufferWithLength:bytesC options:MTLResourceStorageModeShared];
+            if (bufA && bufB && bufC) {
+                id<MTLCommandBuffer> cmdBuf = [gQueue commandBuffer];
+                id<MTLComputeCommandEncoder> encoder = [cmdBuf computeCommandEncoder];
+                f32SgEncode(encoder, sg, bufA, bufB, 0, bufC, m, k, n);
+                [encoder endEncoding];
+                [cmdBuf commit];
+                [cmdBuf waitUntilCompleted];
+                if (cmdBuf.status == MTLCommandBufferStatusCompleted) {
+                    memcpy(c, [bufC contents], bytesC);
+                    return 1;
+                }
+                NSLog(@"[metal_matmul] simdgroup GEMM FAILED (status=%ld, error=%@) - using the tiled kernel",
+                      (long)cmdBuf.status, cmdBuf.error);
+            }
         }
 
         int tile = 8;
@@ -604,6 +684,26 @@ int metal_matmul2(const char* kernel_src,
         id<MTLBuffer> bufC2 = [gDevice newBufferWithLength:bytesC2 options:MTLResourceStorageModeShared];
         if (!bufA1 || !bufB1 || !bufC1 || !bufA2 || !bufB2 || !bufC2) {
             NSLog(@"[metal_matmul2] tao buffer FAILED"); return 0;
+        }
+
+        // Apple7+: two independent simdgroup GEMMs in one encoder (no barrier needed).
+        id<MTLComputePipelineState> sg = (f32SgUsable(m1, k1, n1) && f32SgUsable(m2, k2, n2))
+            ? f32SgPipeline(0) : nil;
+        if (sg) {
+            id<MTLCommandBuffer> cmdBuf = [gQueue commandBuffer];
+            id<MTLComputeCommandEncoder> encoder = [cmdBuf computeCommandEncoder];
+            f32SgEncode(encoder, sg, bufA1, bufB1, 0, bufC1, m1, k1, n1);
+            f32SgEncode(encoder, sg, bufA2, bufB2, 0, bufC2, m2, k2, n2);
+            [encoder endEncoding];
+            [cmdBuf commit];
+            [cmdBuf waitUntilCompleted];
+            if (cmdBuf.status == MTLCommandBufferStatusCompleted) {
+                memcpy(c1, [bufC1 contents], bytesC1);
+                memcpy(c2, [bufC2 contents], bytesC2);
+                return 1;
+            }
+            NSLog(@"[metal_matmul2] simdgroup GEMM FAILED (status=%ld, error=%@) - using matmul2_kernel",
+                  (long)cmdBuf.status, cmdBuf.error);
         }
 
         id<MTLCommandBuffer> cmdBuf = [gQueue commandBuffer];
@@ -1373,6 +1473,14 @@ void metal_free_heap(void* heapPtr) {
 static int encode_gemm_rb(int transposeB, MetalBufferHandle a, MetalBufferHandle b, int bOffsetBytes,
                           MetalBufferHandle c, int m, int k, int n) {
     if (!gSessionEncoder || m <= 0 || k <= 0 || n <= 0) return 0;
+    // Apple7+: simdgroup_matrix GEMM first.
+    id<MTLComputePipelineState> sg = f32SgUsable(m, k, n) ? f32SgPipeline(transposeB) : nil;
+    if (sg) {
+        f32SgEncode(gSessionEncoder, sg, (__bridge id<MTLBuffer>)a, (__bridge id<MTLBuffer>)b,
+                    (NSUInteger)bOffsetBytes, (__bridge id<MTLBuffer>)c, m, k, n);
+        sessionBarrier();
+        return 1;
+    }
     if (getenv("BYBY_METAL_GEMM_RB") && getenv("BYBY_METAL_GEMM_RB")[0] == '0') return 0;
     // The old NN kernel is still ahead for a handful of rows; the NT one is ahead at every size.
     if (!transposeB && m < 16) return 0;
