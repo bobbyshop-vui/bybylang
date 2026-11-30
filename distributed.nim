@@ -1,10 +1,14 @@
 ## Native process scheduling for data-parallel workers.
 ## Each child receives its selected backend and device ordinal before it starts.
+## LAN groups (distributed_lan, exported here) run workers on other machines.
 
 import std/[os, osproc, strtabs, strutils, times, tables, math, sequtils, streams]
 import ./probe
+import ./distributed_lan
 when defined(posix):
   import std/posix
+
+export distributed_lan
 
 type
   ParallelDevice* = object
