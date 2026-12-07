@@ -29,13 +29,14 @@
 # have NO session variant in gpubackend.nim, so they are still generated
 # as immediate calls; they need not be inside "session:" (inside it
 # they still work, they are just not batched).
-import strutils, os, osproc, tables, sequtils, times
+import strutils, os, osproc, tables, sequtils, times, hashes
 import ./gpubackend
 import ./backends/cpu/cpu_backend as cpu
 import ./micro_kernel
 import ./backends/metal/metal_backend
 import ./backends/vulkan/vulkan_driver
 import ./diag as dg
+import ./static_check as sc
 import ./probe
 export gpubackend, micro_kernel, metal_backend, vulkan_driver, probe
 
@@ -1621,6 +1622,9 @@ proc genBlock(tokens: seq[Token], idx: var int, indent: string,
 # --------------------------
 var rawNimOutput = false        ## --raw-nim: also print Nim's own output
 var showNimWarnings = false     ## --nim-warnings: report Nim warnings of the generated code
+var strictMode = false          ## --strict: Nim's strictDefs/strictCaseObjects checks as errors
+var emitNimFile = ""            ## --emit-nim=FILE: also save the generated Nim code (debugging)
+var staticChecks = true         ## --no-static-check turns the compile-time panic checks off
 
 type NimDiag = object
   path, sev, msg: string
@@ -1664,12 +1668,12 @@ proc stripMarker(nimLine: string): string =
   let at = nimLine.rfind(" #bb:")
   if at < 0: nimLine else: nimLine[0 ..< at]
 
-proc reportNimOutput(output, nimFile: string): int =
-  ## Print the diagnostics that belong to the generated file as clang-style messages on the
-  ## .bybylang source. Returns the number of errors shown.
-  let nimLines = readFile(nimFile).splitLines
+proc reportNimOutput(output: string, nimLines: seq[string]): int =
+  ## Print the diagnostics that belong to the generated code as clang-style messages on the
+  ## .bybylang source. The code is compiled from stdin, so Nim names it `stdinfile.nim`.
+  ## Returns the number of errors shown.
   for d in parseNimOutput(output):
-    let ours = d.path.extractFilename == nimFile.extractFilename
+    let ours = d.path.extractFilename == "stdinfile.nim"
     let isError = d.sev == "Error"
     if not isError and not (ours and showNimWarnings and d.sev == "Warning"): continue
     if not ours:
@@ -1766,12 +1770,16 @@ proc generateNimCode(tokens: seq[Token], outFile: string) =
       mainTokens.add(t)
       idx.inc
 
-  # --- create the file ---
-  var nimFile = outFile
-  if not nimFile.endsWith(".nim"): nimFile &= ".nim"
-  traceInfo("Writing to: " & nimFile)
-
+  # --- the generated module lives only in memory ---
   var code = newSeq[string]()
+  if strictMode:
+    # Nim's own definite-initialization and case-object field checks, as errors (module local:
+    # library modules are not affected).
+    code.add("{.experimental: \"strictDefs\".}")
+    code.add("{.experimental: \"strictCaseObjects\".}")
+    code.add("{.warningAsError[ProveInit]: on.}")
+    code.add("{.warningAsError[Uninit]: on.}")
+    code.add("{.warningAsError[ProveField]: on.}")
   code.add("import strutils, sequtils")
   code.add("import bybylang")
   code.add("import diag")
@@ -1870,13 +1878,33 @@ proc generateNimCode(tokens: seq[Token], outFile: string) =
     let topLines = genBlock(mainTokens, tidx, "", funcNames, topVars)
     for l in topLines: code.add(l)
 
-  writeFile(nimFile, code.join("\n"))
-  traceInfo("Generated " & $code.len & " lines of Nim code")
-  
-  let nimcacheDir = getEnv("BYBYLANG_NIMCACHE").strip()
-  let nimcacheArg = if nimcacheDir.len > 0:
-      " --nimcache:" & quoteShell(nimcacheDir)
-    else: ""
+  let source = code.join("\n") & "\n"
+  traceInfo("Generated " & $code.len & " lines of Nim code (in memory)")
+  if emitNimFile.len > 0:
+    # debugging aid only: the build itself never reads this file
+    writeFile(emitNimFile, source)
+    traceInfo("Wrote the generated Nim code to: " & emitNimFile)
+
+  # The code goes to `nim c -` through a pipe. Nim runs in the directory of the output, where the
+  # .nim file used to be written, so nim.cfg lookup, relative `--path` options and relative
+  # `import nim` paths resolve exactly as before.
+  let outAbs = absolutePath(outFile)
+  let workDir = outAbs.parentDir()
+  createDir(workDir)
+  # Every program compiled from stdin is the module `stdinfile`: give each output its own
+  # nimcache so two builds never share (or race on) the same C files.
+  let tag = outAbs.extractFilename & "_" & toHex(cast[uint32](hash(outAbs)))
+  var nimcacheDir = getEnv("BYBYLANG_NIMCACHE").strip()
+  if nimcacheDir.len > 0:
+    nimcacheDir = nimcacheDir / tag
+  else:
+    when defined(linux):
+      # a RAM disk when there is one
+      if dirExists("/dev/shm"):
+        nimcacheDir = "/dev/shm" / ("bybylang-" & getEnv("USER", "user")) / tag
+    if nimcacheDir.len == 0:
+      nimcacheDir = getCacheDir() / "bybylang" / tag
+  let nimcacheArg = " --nimcache:" & quoteShell(absolutePath(nimcacheDir))
   # `traceback` needs Nim stack frames, which -d:release drops; turn them on only when it is used.
   var usesTraceback = false
   for t in tokens:
@@ -1887,11 +1915,11 @@ proc generateNimCode(tokens: seq[Token], outFile: string) =
   let extraFlags = getEnv("BYBYLANG_NIM_FLAGS").strip()
   let cmd = "nim c -d:release --hints:off --colors:off" & stackFlags &
     (if extraFlags.len > 0: " " & extraFlags else: "") & " --path:" & quoteShell(getAppDir()) &
-    nimcacheArg & " -o:" & quoteShell(outFile) & " " & quoteShell(nimFile)
-  traceInfo("Compiling with: " & cmd)
-  let res = execCmdEx(cmd)
+    nimcacheArg & " -o:" & quoteShell(outAbs) & " -"
+  traceInfo("Compiling from memory with: " & cmd)
+  let res = execCmdEx(cmd, input = source, workingDir = workDir)
   if rawNimOutput: echo res.output
-  let shown = reportNimOutput(res.output, nimFile)
+  let shown = reportNimOutput(res.output, source.splitLines)
   if res.exitCode != 0:
     if shown == 0 and not rawNimOutput:
       # Nim failed without a diagnostic we can place: show what it said.
@@ -1924,8 +1952,14 @@ proc main() =
       showNimWarnings = true
     elif a == "-Werror":
       dg.gDiagWarningsAsErrors = true
+    elif a == "--strict":
+      strictMode = true
+    elif a == "--no-static-check":
+      staticChecks = false
+    elif a.startsWith("--emit-nim="):
+      emitNimFile = a["--emit-nim=".len .. ^1]
     elif a.startsWith("--aot="):
-      aotFile = a.split('=')[1]
+      aotFile = a["--aot=".len .. ^1]
     elif a == "--help" or a == "-h":
       echo "Usage: ./bybylang <file.bybylang> [options]"
       echo ""
@@ -1937,6 +1971,9 @@ proc main() =
       echo "  --raw-nim           Also print the Nim compiler's own output"
       echo "  --nim-warnings      Report Nim warnings of the generated code"
       echo "  -Werror             Treat warnings as errors"
+      echo "  --strict            Nim definite-initialization and case-object field checks as errors"
+      echo "  --no-static-check   Skip the compile-time checks for operations that always panic"
+      echo "  --emit-nim=FILE     Also save the generated Nim code to FILE (the build uses memory)"
       echo "  --help, -h          Show this help"
       quit(0)
     elif i == 0 or inputFile == "":
@@ -1958,6 +1995,23 @@ proc main() =
     stderr.writeLine $dg.gDiagErrors & " error(s) generated."
     quit(1)
   traceInfo("Tokenization complete, " & $tokens.len & " tokens")
+
+  if staticChecks:
+    # Operations that can only fail (constant index out of bounds, division by zero, overflow,
+    # nil dereference, `get` on `none`) are rejected now instead of panicking at run time.
+    var srcCache = initTable[string, seq[string]]()
+    var lines: seq[sc.CheckLine]
+    for t in tokens:
+      if t.file notin srcCache:
+        srcCache[t.file] = if fileExists(t.file): readFile(t.file).splitLines else: @[]
+      let src = srcCache[t.file]
+      let full = if t.line >= 1 and t.line <= src.len: src[t.line - 1] else: t.text
+      lines.add sc.CheckLine(file: t.file, line: t.line, indent: t.indent, text: full.strip(),
+                             source: full, sym: t.sym)
+    let (errs, _) = sc.runChecks(lines)
+    if errs > 0 and not ignoreErrors:
+      stderr.writeLine $dg.gDiagErrors & " error(s) generated."
+      quit(1)
 
   if aotFile != "":
     traceInfo("Generating AOT executable: " & aotFile)

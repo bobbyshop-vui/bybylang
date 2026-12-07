@@ -36,5 +36,5 @@ test: build
 	./$(DEMO_OUT)
 
 clean:
-	rm -f $(BIN) $(DEMO_OUT) $(DEMO_OUT).nim
+	rm -f $(BIN) $(DEMO_OUT)
 	rm -rf ~/.cache/nim/$(notdir $(BIN))_r ~/.cache/nim/$(notdir $(DEMO_OUT))_r

@@ -20,7 +20,39 @@ nim c -d:release -o:bybylang bybylang.nim
 ./demo/demo_gpu_out
 ```
 
-`--aot=<path>` generates `<path>.nim`, compiles it with Nim, and produces the binary `<path>`.
+`--aot=<path>` generates the Nim code in memory, pipes it to `nim c -` and produces the binary `<path>`. No `.nim` file is written. Nim runs in the directory of `<path>`, so `nim.cfg`, relative `--path` options and relative `import nim` paths resolve from there. Each output gets its own nimcache directory, named after the output (under `$BYBYLANG_NIMCACHE` when set, otherwise `/dev/shm/bybylang-$USER/` on Linux or under `bybylang/` in the user cache directory). Run without `--aot` to only check a program.
+
+| Option | Effect |
+| --- | --- |
+| `--aot=FILE` | Compile to the executable `FILE`. |
+| `--emit-nim=FILE` | Also save the generated Nim code to `FILE`, for debugging. The build itself does not read it. |
+| `--strict` | Nim's definite-initialization and case-object field checks (`strictDefs`, `strictCaseObjects`) as errors, in the generated module only. |
+| `--no-static-check` | Skip the compile-time panic checks described below. |
+| `--quiet`, `-v`, `-vv` | Less output, or the info / debug compiler log. |
+| `--raw-nim`, `--nim-warnings`, `-Werror` | Nim's own output, Nim warnings of the generated code, warnings as errors. |
+| `--ignore-errors` | Keep going after source errors. |
+
+### Compile-time panic checks
+
+Nim checks indices, divisions, conversions and overflow while the program runs. A constant mistake only shows up as a crash when that line executes. Like rustc's `unconditional_panic` and `arithmetic_overflow` lints, BybyLang evaluates the values it can know before generating code and rejects a statement that can never succeed:
+
+```text
+prog.bybylang:3:7: error: this operation will panic at runtime
+print a[i]
+      ^~~~
+note: index out of bounds: the length is 3 but the index is 5
+```
+
+| Detected | Example | Nim at run time |
+| --- | --- | --- |
+| Constant index or slice out of bounds, including `^k`, `.len`, `.high` | `let a = [1, 2, 3]` then `a[5]`, `a[^4]`, `a[1..3]`, `names[names.len]` | `IndexDefect` / `RangeDefect` |
+| Division or remainder by a known zero | `let z = 0` then `10 div z`, `7 mod (2 - 2)` | `DivByZeroDefect` |
+| Signed or `char` conversion out of range | `let big = 300` then `int8(big)` | `RangeDefect` |
+| Constant arithmetic overflow | `let k: int8 = 100` then `k * 2`, `high(int) + 1` | `OverflowDefect` |
+| Field access or `[]` on a ref that was never assigned | `var p: Node` then `p.value` | nil dereference crash |
+| `get` on an option bound to `none` | `let o = none(int)` then `o.get` | `UnpackDefect` |
+
+Facts come only from values that cannot change: `const`/`let` integers, array literals and `array[N, T]` types, immutable seq/string literals, `let o = none(T)`, and a local `var` of a ref type that nothing assigned. A name is no longer known after an assignment, after being passed to a call that may change it, after a call to a function of the program (it may assign globals), or inside a block whose condition tests it (`if i < a.len:`, `if p != nil:`), so guarded code is never reported. Expressions with `and`/`or`/`if` are skipped, and `when false:` bodies are not checked. Inside `try` the finding is a warning, because the program may catch the defect. Unsigned conversions such as `uint8(-1)` wrap in Nim and are not reported.
 
 ### Diagnostics: errors, `warn`, `error`, `traceback`
 
@@ -451,7 +483,7 @@ Parser quirks worth knowing:
 - `apu pin <n> is <state>` reads `n` from word index 2 and `state` from word index 4 — extra or missing words will misparse silently.
 - `tran pulse pin <n> width <w>` reads `n` from word index 3 and `w` as the **last** word on the line.
 
-`apuTran`, `apuMem`, `apuCore`, `apuPin`, `bitSend`, `bitRecv`, `memMap`, `memPush`, `tranPulse` show up as "declared but not used" warnings only when compiling `bybylang.nim` itself (the compiler for the DSL) — that warning is irrelevant to whether the DSL syntax works. The AOT-generated output (`--aot=...nim`) re-declares its own copies of these same procs (see `bybylang.nim` ~line 775 onward) so the compiled program can actually call them at runtime.
+`apuTran`, `apuMem`, `apuCore`, `apuPin`, `bitSend`, `bitRecv`, `memMap`, `memPush`, `tranPulse` show up as "declared but not used" warnings only when compiling `bybylang.nim` itself (the compiler for the DSL) — that warning is irrelevant to whether the DSL syntax works. The AOT-generated code (built in memory by `--aot=...`) re-declares its own copies of these same procs (see `bybylang.nim` ~line 775 onward) so the compiled program can actually call them at runtime.
 
 ---
 
