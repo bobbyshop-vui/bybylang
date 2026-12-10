@@ -1961,7 +1961,7 @@ proc main() =
     elif a.startsWith("--aot="):
       aotFile = a["--aot=".len .. ^1]
     elif a == "--help" or a == "-h":
-      echo "Usage: ./bybylang <file.bybylang> [options]"
+      echo "Usage: bybylang <file.bybylang> [options]"
       echo ""
       echo "Options:"
       echo "  --aot=FILE          Compile to executable FILE"
@@ -1980,7 +1980,7 @@ proc main() =
       inputFile = a
 
   if inputFile == "":
-    echo "Usage: ./bybylang <file.bybylang> [--ignore-errors] [--quiet] [--aot=output]"
+    echo "Usage: bybylang <file.bybylang> [--ignore-errors] [--quiet] [--aot=output]"
     quit(1)
 
   if not fileExists(inputFile):

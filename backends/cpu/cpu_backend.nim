@@ -19,7 +19,7 @@ const
   CpuBackendDir = currentSourcePath().parentDir
   CpuHeader = "cpu_kernels.h"
 
-{.passC: "-I" & CpuBackendDir.}
+{.passC: "-I" & quoteShell(CpuBackendDir).}
 {.passC: "-O3".}
 {.passC: "-std=c11".}
 {.compile: CpuBackendDir / "cpu_kernels.c".}

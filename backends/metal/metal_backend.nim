@@ -8,7 +8,7 @@ proc c_free(p: pointer) {.importc: "free", header: "<stdlib.h>".}
 
 when defined(macosx):
   const metalDir = currentSourcePath().parentDir()
-  {.passC: "-I" & metalDir.}
+  {.passC: "-I" & quoteShell(metalDir).}
   {.passC: "-fobjc-arc".}
   {.passL: "-framework Metal -framework Foundation -framework MetalPerformanceShaders".}
   {.compile: "metal_shim.m".}

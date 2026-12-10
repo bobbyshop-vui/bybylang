@@ -6,6 +6,22 @@ operations. The `micro kernel` block defines VM bytecode for Metal and Vulkan
 lowering or the CPU interpreter. The DSL also supports general control flow and
 hardware-simulation commands.
 
+## Install with Nimble
+
+```sh
+nimble install https://github.com/bobbyshop-vui/bybylang
+```
+
+Nimble installs the `bybylang` compiler and the sources it needs to build
+programs. The installer adds Nimble's bin directory to your user `PATH` for
+the default global install when needed. Open a new terminal if the installer
+updated your shell profile, or sign in again on Windows.
+
+```sh
+bybylang --help
+bybylang hello.bybylang --aot=hello
+```
+
 ## Build & run
 
 ```bash
