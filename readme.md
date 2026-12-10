@@ -1,8 +1,8 @@
 # BybyLang
 
-A Nim-based DSL that compiles to Nim source and then a native executable or
-shared library. Its `gpu ...` commands generate tensor operations and
-`session:` batches supported operations. The `micro kernel` block defines VM
+A Nim-based DSL that compiles to Nim source and then a native executable, shared
+library, or relocatable object. Its `gpu ...` commands generate tensor operations
+and `session:` batches supported operations. The `micro kernel` block defines VM
 bytecode for Metal and Vulkan lowering or the CPU interpreter. The DSL also
 supports general control flow and hardware-simulation commands.
 
@@ -36,12 +36,13 @@ nim c -d:release -o:bybylang bybylang.nim
 ./demo/demo_gpu_out
 ```
 
-`--aot=<path>` and `--lib=<path>` generate Nim code in memory and pipe it to `nim c -`. Nim runs in the output directory, so `nim.cfg`, relative `--path` options and relative `import nim` paths resolve from there. Each output gets its own nimcache directory, named after the output (under `$BYBYLANG_NIMCACHE` when set, otherwise `/dev/shm/bybylang-$USER/` on Linux or under `bybylang/` in the user cache directory). Run without an output option to only check a program.
+`--aot=<path>`, `--lib=<path>`, and `--obj=<path>` generate Nim code in memory and pipe it to `nim c -`. Nim runs in the output directory, so `nim.cfg`, relative `--path` options and relative `import nim` paths resolve from there. Each output gets its own nimcache directory, named after the output (under `$BYBYLANG_NIMCACHE` when set, otherwise `/dev/shm/bybylang-$USER/` on Linux or under `bybylang/` in the user cache directory). Run without an output option to only check a program.
 
 | Option | Effect |
 | --- | --- |
 | `--aot=FILE` | Compile to the executable `FILE`. |
 | `--lib=FILE` | Compile to a shared library. Add the platform extension if `FILE` has none. |
+| `--obj=FILE` | Compile to a relocatable object with GCC or Clang. Add `.o` if `FILE` has no extension. |
 | `--emit-nim=FILE` | Also save the generated Nim code to `FILE`, for debugging. The build itself does not read it. |
 | `--strict` | Nim's definite-initialization and case-object field checks (`strictDefs`, `strictCaseObjects`) as errors, in the generated module only. |
 | `--no-static-check` | Skip the compile-time panic checks described below. |
@@ -66,6 +67,37 @@ This produces `libcalc.dylib` on macOS, `libcalc.so` on Linux, or `libcalc.dll`
 on Windows. When cross-compiling, specify the filename with the target platform's
 extension. Use C-compatible types such as `cint` for exported function
 parameters and results. Top-level statements run when the library is loaded.
+
+### Build a relocatable object
+
+Use the same `calc.bybylang` example to build a single object containing the
+compiled program and its Nim modules.
+
+```sh
+bybylang calc.bybylang --obj=calc.o
+```
+
+In `main.c`, call `NimMain()` once to initialize the Nim runtime and execute
+the BybyLang top-level statements before calling exported functions.
+
+```c
+void NimMain(void);
+int calc_add(int a, int b);
+
+int main(void) {
+    NimMain();
+    return calc_add(20, 22) == 42 ? 0 : 1;
+}
+```
+
+Link the object and its system dependencies for your platform.
+
+```sh
+# macOS
+cc main.c calc.o -framework Metal -framework Foundation -framework MetalPerformanceShaders -o calc
+# Linux
+cc main.c calc.o -pthread -ldl -lm -o calc
+```
 
 ### Compile-time panic checks
 

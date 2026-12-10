@@ -1,4 +1,4 @@
-# bybylang.nim - BybyLang AOT compiler for executables and shared libraries
+# bybylang.nim - BybyLang AOT compiler for executables, shared libraries, and objects
 # Functions: "function NAME" or "function NAME(a: int, b = 2): T {.pragma.}"
 # opens a definition; its body is the block indented under that line.
 #
@@ -1728,7 +1728,10 @@ proc reportNimOutput(output: string, nimLines: seq[string]): int =
 # --------------------------
 # Generate Nim code + compile to binary release
 # --------------------------
-proc generateNimCode(tokens: seq[Token], outFile: string, buildLibrary = false) =
+type AotOutput = enum
+  aotExecutable, aotSharedLibrary, aotObject
+
+proc generateNimCode(tokens: seq[Token], outFile: string, output: AotOutput) =
   traceInfo("Generating Nim code for: " & outFile)
   # Split the program into top-level type/const declarations, functions (in
   # source order, so a function may call any function defined above it) and
@@ -1772,6 +1775,9 @@ proc generateNimCode(tokens: seq[Token], outFile: string, buildLibrary = false) 
 
   # --- the generated module lives only in memory ---
   var code = newSeq[string]()
+  if output == aotObject:
+    code.add("when not (defined(gcc) or defined(clang)):")
+    code.add("  {.error: \"--obj requires GCC or Clang\".}")
   if strictMode:
     # Nim's own definite-initialization and case-object field checks, as errors (module local:
     # library modules are not affected).
@@ -1913,9 +1919,22 @@ proc generateNimCode(tokens: seq[Token], outFile: string, buildLibrary = false) 
   let stackFlags = if usesTraceback: " --stackTrace:on --lineTrace:on" else: ""
   # BYBYLANG_NIM_FLAGS adds Nim options (for example a cross-compile: --cpu:arm64 --passC:"-arch arm64").
   let extraFlags = getEnv("BYBYLANG_NIM_FLAGS").strip()
-  let libraryFlag = if buildLibrary: " --app:lib" else: ""
+  let targetFlags = case output
+    of aotExecutable: ""
+    of aotSharedLibrary: " --app:lib"
+    of aotObject:
+      # Partially link just the compiled objects. The final linker supplies libraries and startup code.
+      const linkTemplate = "-r -nostdlib -o $exefile $objfiles"
+      var flags = " --backend:c --app:console --noMain:on --passC:-fPIC"
+      for compiler in ["gcc", "clang"]:
+        flags.add " --" & compiler & ".linkTmpl:" & quoteShell(linkTemplate)
+        # The Darwin driver otherwise uses the host architecture for the partial link.
+        for (cpu, arch) in [("amd64", "x86_64"), ("arm64", "arm64")]:
+          flags.add " --" & cpu & ".macosx." & compiler & ".linkTmpl:" &
+            quoteShell("-arch " & arch & " " & linkTemplate)
+      flags
   let cmd = "nim c -d:release --hints:off --colors:off" & stackFlags &
-    (if extraFlags.len > 0: " " & extraFlags else: "") & libraryFlag &
+    (if extraFlags.len > 0: " " & extraFlags else: "") & targetFlags &
     " --path:" & quoteShell(getAppDir()) & nimcacheArg & " -o:" & quoteShell(outAbs) & " -"
   traceInfo("Compiling from memory with: " & cmd)
   let res = execCmdEx(cmd, input = source, workingDir = workDir)
@@ -1928,7 +1947,10 @@ proc generateNimCode(tokens: seq[Token], outFile: string, buildLibrary = false) 
         $res.exitCode & ")", notes = @[res.output.strip()])
     stderr.writeLine $max(shown, 1) & " error(s) generated."
     quit(1)
-  let outputKind = if buildLibrary: "shared library" else: "executable"
+  let outputKind = case output
+    of aotExecutable: "executable"
+    of aotSharedLibrary: "shared library"
+    of aotObject: "object file"
   traceInfo("Built " & outputKind & ": " & outFile)
 
 # --------------------------
@@ -1939,6 +1961,7 @@ proc main() =
   var args = commandLineParams()
   var aotFile = ""
   var libFile = ""
+  var objFile = ""
   
   for i, a in args:
     if a == "--ignore-errors":
@@ -1968,12 +1991,18 @@ proc main() =
         dg.diagEmit(dg.dsError, "", 0, 0, "specify the shared library path with --lib=FILE")
         quit(1)
       libFile = a["--lib=".len .. ^1]
+    elif a == "--obj" or a.startsWith("--obj="):
+      if a.len <= "--obj=".len:
+        dg.diagEmit(dg.dsError, "", 0, 0, "specify the object file path with --obj=FILE")
+        quit(1)
+      objFile = a["--obj=".len .. ^1]
     elif a == "--help" or a == "-h":
       echo "Usage: bybylang <file.bybylang> [options]"
       echo ""
       echo "Options:"
       echo "  --aot=FILE          Compile to executable FILE"
       echo "  --lib=FILE          Compile to a shared library, adding the platform extension if omitted"
+      echo "  --obj=FILE          Compile to a relocatable object, adding .o if omitted"
       echo "  --ignore-errors     Ignore non-fatal errors"
       echo "  --quiet             Suppress informational output"
       echo "  -v, -vv             Verbose compiler log (info / debug)"
@@ -1989,11 +2018,11 @@ proc main() =
       inputFile = a
 
   if inputFile == "":
-    echo "Usage: bybylang <file.bybylang> [--aot=FILE | --lib=FILE] [options]"
+    echo "Usage: bybylang <file.bybylang> [--aot=FILE | --lib=FILE | --obj=FILE] [options]"
     quit(1)
 
-  if aotFile.len > 0 and libFile.len > 0:
-    dg.diagEmit(dg.dsError, "", 0, 0, "specify either --aot=FILE or --lib=FILE")
+  if [aotFile, libFile, objFile].countIt(it.len > 0) > 1:
+    dg.diagEmit(dg.dsError, "", 0, 0, "specify one of --aot=FILE, --lib=FILE, or --obj=FILE")
     quit(1)
 
   if not fileExists(inputFile):
@@ -2026,12 +2055,13 @@ proc main() =
       stderr.writeLine $dg.gDiagErrors & " error(s) generated."
       quit(1)
 
-  if libFile.len > 0:
-    let output = libFile.addFileExt(DynlibFormat.splitFile.ext)
-    generateNimCode(tokens, output, buildLibrary = true)
+  if objFile.len > 0:
+    generateNimCode(tokens, objFile.addFileExt("o"), aotObject)
+  elif libFile.len > 0:
+    generateNimCode(tokens, libFile.addFileExt(DynlibFormat.splitFile.ext), aotSharedLibrary)
   elif aotFile != "":
     traceInfo("Generating AOT executable: " & aotFile)
-    generateNimCode(tokens, aotFile)
+    generateNimCode(tokens, aotFile, aotExecutable)
   else:
     traceInfo("No AOT output specified")
 
