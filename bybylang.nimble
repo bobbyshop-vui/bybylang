@@ -1,6 +1,6 @@
 import std/[os, sequtils, strutils]
 
-version = "3.31.0"
+version = "3.32.0"
 author = "BybyLang contributors"
 description = "BybyLang ahead-of-time compiler and GPU runtime"
 license = "MIT"

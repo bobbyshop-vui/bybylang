@@ -246,9 +246,15 @@ static size_t cache_bytes_apple(const char* name, size_t fallback) {
 static size_t cache_bytes_linux(int level, size_t fallback) {
     long v = 0;
     switch (level) {
+#if defined(_SC_LEVEL1_DCACHE_SIZE)
     case 1: v = sysconf(_SC_LEVEL1_DCACHE_SIZE); break;
+#endif
+#if defined(_SC_LEVEL2_CACHE_SIZE)
     case 2: v = sysconf(_SC_LEVEL2_CACHE_SIZE); break;
+#endif
+#if defined(_SC_LEVEL3_CACHE_SIZE)
     case 3: v = sysconf(_SC_LEVEL3_CACHE_SIZE); break;
+#endif
     default: break;
     }
     return v > 0 ? (size_t)v : fallback;

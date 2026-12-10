@@ -1,4 +1,4 @@
-# bybylang.nim - BybyLang AOT executable + Nim code generation + auto compile release
+# bybylang.nim - BybyLang AOT compiler for executables and shared libraries
 # Functions: "function NAME" or "function NAME(a: int, b = 2): T {.pragma.}"
 # opens a definition; its body is the block indented under that line.
 #
@@ -1728,7 +1728,7 @@ proc reportNimOutput(output: string, nimLines: seq[string]): int =
 # --------------------------
 # Generate Nim code + compile to binary release
 # --------------------------
-proc generateNimCode(tokens: seq[Token], outFile: string) =
+proc generateNimCode(tokens: seq[Token], outFile: string, buildLibrary = false) =
   traceInfo("Generating Nim code for: " & outFile)
   # Split the program into top-level type/const declarations, functions (in
   # source order, so a function may call any function defined above it) and
@@ -1913,9 +1913,10 @@ proc generateNimCode(tokens: seq[Token], outFile: string) =
   let stackFlags = if usesTraceback: " --stackTrace:on --lineTrace:on" else: ""
   # BYBYLANG_NIM_FLAGS adds Nim options (for example a cross-compile: --cpu:arm64 --passC:"-arch arm64").
   let extraFlags = getEnv("BYBYLANG_NIM_FLAGS").strip()
+  let libraryFlag = if buildLibrary: " --app:lib" else: ""
   let cmd = "nim c -d:release --hints:off --colors:off" & stackFlags &
-    (if extraFlags.len > 0: " " & extraFlags else: "") & " --path:" & quoteShell(getAppDir()) &
-    nimcacheArg & " -o:" & quoteShell(outAbs) & " -"
+    (if extraFlags.len > 0: " " & extraFlags else: "") & libraryFlag &
+    " --path:" & quoteShell(getAppDir()) & nimcacheArg & " -o:" & quoteShell(outAbs) & " -"
   traceInfo("Compiling from memory with: " & cmd)
   let res = execCmdEx(cmd, input = source, workingDir = workDir)
   if rawNimOutput: echo res.output
@@ -1927,7 +1928,8 @@ proc generateNimCode(tokens: seq[Token], outFile: string) =
         $res.exitCode & ")", notes = @[res.output.strip()])
     stderr.writeLine $max(shown, 1) & " error(s) generated."
     quit(1)
-  traceInfo("Built executable: " & outFile)
+  let outputKind = if buildLibrary: "shared library" else: "executable"
+  traceInfo("Built " & outputKind & ": " & outFile)
 
 # --------------------------
 # Main
@@ -1936,6 +1938,7 @@ proc main() =
   var inputFile = ""
   var args = commandLineParams()
   var aotFile = ""
+  var libFile = ""
   
   for i, a in args:
     if a == "--ignore-errors":
@@ -1960,11 +1963,17 @@ proc main() =
       emitNimFile = a["--emit-nim=".len .. ^1]
     elif a.startsWith("--aot="):
       aotFile = a["--aot=".len .. ^1]
+    elif a == "--lib" or a.startsWith("--lib="):
+      if a.len <= "--lib=".len:
+        dg.diagEmit(dg.dsError, "", 0, 0, "specify the shared library path with --lib=FILE")
+        quit(1)
+      libFile = a["--lib=".len .. ^1]
     elif a == "--help" or a == "-h":
       echo "Usage: bybylang <file.bybylang> [options]"
       echo ""
       echo "Options:"
       echo "  --aot=FILE          Compile to executable FILE"
+      echo "  --lib=FILE          Compile to a shared library, adding the platform extension if omitted"
       echo "  --ignore-errors     Ignore non-fatal errors"
       echo "  --quiet             Suppress informational output"
       echo "  -v, -vv             Verbose compiler log (info / debug)"
@@ -1980,7 +1989,11 @@ proc main() =
       inputFile = a
 
   if inputFile == "":
-    echo "Usage: bybylang <file.bybylang> [--ignore-errors] [--quiet] [--aot=output]"
+    echo "Usage: bybylang <file.bybylang> [--aot=FILE | --lib=FILE] [options]"
+    quit(1)
+
+  if aotFile.len > 0 and libFile.len > 0:
+    dg.diagEmit(dg.dsError, "", 0, 0, "specify either --aot=FILE or --lib=FILE")
     quit(1)
 
   if not fileExists(inputFile):
@@ -2013,7 +2026,10 @@ proc main() =
       stderr.writeLine $dg.gDiagErrors & " error(s) generated."
       quit(1)
 
-  if aotFile != "":
+  if libFile.len > 0:
+    let output = libFile.addFileExt(DynlibFormat.splitFile.ext)
+    generateNimCode(tokens, output, buildLibrary = true)
+  elif aotFile != "":
     traceInfo("Generating AOT executable: " & aotFile)
     generateNimCode(tokens, aotFile)
   else:
